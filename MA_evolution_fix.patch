@@ -1,0 +1,377 @@
+From d310446d2a219ef789a4efd22bd6d61595ae71bd Mon Sep 17 00:00:00 2001
+From: Codex <codex@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 23:25:24 +0000
+Subject: [PATCH] Fix MA offspring selection and local candidate ranking
+
+---
+ MA_PATCH.md         |  38 +++++++++
+ src/pt2/__init__.py | 190 +++++++++++++++++---------------------------
+ tests/test_ma.py    |  49 ++++++++++++
+ 3 files changed, 160 insertions(+), 117 deletions(-)
+ create mode 100644 MA_PATCH.md
+ create mode 100644 tests/test_ma.py
+
+diff --git a/MA_PATCH.md b/MA_PATCH.md
+new file mode 100644
+index 0000000..724c777
+--- /dev/null
++++ b/MA_PATCH.md
+@@ -0,0 +1,38 @@
++# Memetic algorithm fixes
++
++The original MA can load a valid instance and write a tour and packing plan. The generation loop also evaluates offspring, but discards the array returned by `np.append`. Survivor selection then ranks the same parents again. In the linked example, the best score stayed at 11,369.15 from initialization to generation 107. [Original selection code](https://github.com/joldio/Nature-Inspired-TTP/blob/fc57a273b70183d3c2bac905d509d1ef27f49f8e/src/pt2/__init__.py#L483-L496) · [NumPy append semantics](https://numpy.org/doc/stable/reference/generated/numpy.append.html)
++
++| Step | Code | What the patch does |
++| --- | --- | --- |
++| Pass the settings into the search | `main` and `solve_MA` | Read the instance path, budget and seed from the CLI. Pass the seed to the MA's own random number generator. The fixed-generation option lets reviewers reproduce the comparison. |
++| Combine the two parts of a solution | `solve_TTP` | Continue using ordered crossover for the tour and one-point crossover for the packing plan. Score each solution as item profit minus rental rate times loaded travel time. |
++| Choose a local move | `repeat_twoopt` and `repeat_bflip` | Use a one-dimensional score array and `np.argmax`. The old code sorted across one column and returned the first sample even when a later sample scored higher. Keep the depot at the start after a reversal. |
++| Select the next generation | `solve_TTP` | Keep feasible, unique offspring. Concatenate them with the parents once and keep the best candidates by net score. A useful child can now become a parent in the following generation. |
++
++## Paper
++
++Mei, Y., Li, X. and Yao, X. (2016) ‘On investigation of interdependence between sub-problems of the Travelling Thief Problem’, *Soft Computing*, 20(1), pp. 157–172. [DOI](https://doi.org/10.1007/s00500-014-1487-2)
++
++Section 3.2 and **Algorithm 5** (p. 162) give the outer MA loop. **Algorithm 6** (p. 163), lines 6–7, gives the two crossover operators. Lines 15–22 choose and accept improvements in local search. Lines 27–30 join parents and offspring, rank them and retain the top population. This implementation samples the 2-opt and bit-flip neighbourhoods with finite budgets. The paper also considers an exchange (EX) move.
++
++## Reproduce one run
++
++From the repository root, use a Python environment with NumPy and SciPy. The checks were run with Python 3.12.14, NumPy 2.3.5 and SciPy 1.16.3.
++
++```sh
++python -m unittest discover -s tests -v
++python src/pt2/__init__.py src/joeblems/a280_n1395_uncorr-similar-weights_05.ttp \
++  --population 100 --generations 107 --seed 0
++```
++
++All three runs below started at 11,369.15 with the same instance, effective seed, population and generation count. The original was driven for 107 generations directly because its CLI used a hard-coded file and a time budget.
++
++| Version | Final net score |
++| --- | ---: |
++| Original commit `fc57a27` | 11,369.15 |
++| Earlier local prototype with survivor selection fixed | 37,981.15 |
++| This branch, including best sampled move selection | 27,138.49 |
++
++The latest run accepted eight offspring at generation one. Its final tour and packing plan were independently checked, with profit 353,065, time 4,483.170750, and weight 510,356 below the capacity of 637,010. Selecting a different local move changes the subsequent search, so the corrected version can finish below the earlier prototype for one seed. The comparison holds generation counts fixed; it does not match elapsed time or evaluation counts.
++
++The command writes one best net-score solution next to the input. The GECCO 2019 submission also requires the time and profit of submitted solutions in paired `.x` and `.f` files across nine instances. [Competition format](https://github.com/blankjul/gecco19-thief/blob/master/docs/source/index.rst)
+diff --git a/src/pt2/__init__.py b/src/pt2/__init__.py
+index 4ada5cf..f48839d 100644
+--- a/src/pt2/__init__.py
++++ b/src/pt2/__init__.py
+@@ -363,6 +363,9 @@ class MA_TTP:
+         child[:cut1] = x[:cut1]
+         child[cut1:cut2] = np.flip(x[cut1:cut2])
+         child[cut2:] = x[cut2:]
++        # Reversal may move the depot. City 1 (index 0) must stay the start.
++        if child[0] != 0:
++            child = np.roll(child, -np.flatnonzero(child == 0)[0])
+         return child
+ 
+     # The reference strategy performs 2-opt for all possible combinations and takes the max.
+@@ -371,7 +374,7 @@ class MA_TTP:
+     def repeat_twoopt(self, x1, x2, rep_num):
+         len = self.inst.n
+         strategies = np.empty((rep_num, len), dtype=x1.dtype)
+-        results = np.empty([rep_num, 1])
++        results = np.empty(rep_num)
+         for i in range(rep_num):
+             # each run should be uniquely random
+             opt_tour = self.twoopt_crossover(x1)
+@@ -379,16 +382,14 @@ class MA_TTP:
+             result = evaluate(self.inst, opt_tour, x2, generous=True)
+             strategies[i] = opt_tour
+             results[i] = result
+-        # sort results by the best
+-        sort = np.argsort(results)[::-1]
+-        # returns the number one best strategy
+-        return strategies[sort][0][0], results[sort][0][0][0]
++        best = int(np.argmax(results))
++        return strategies[best], results[best]
+ 
+     # sadly bflip is also very expensive to perform exhaustively, so we've got the same issue. In order to allow for decent flippage, we'll flip a random range of bits equal to a percentage of the total.
+     def repeat_bflip(self, x1, x2, rep_num, flip_p):
+         len = self.inst.m
+         strategies = np.empty((rep_num, len), dtype=x2.dtype)
+-        results = np.empty([rep_num, 1])
++        results = np.empty(rep_num)
+         for i in range(rep_num):
+             flip_mask = self.rng.random(len) < flip_p
+             flip_pack = x2^flip_mask
+@@ -396,10 +397,8 @@ class MA_TTP:
+             strategies[i] = flip_pack
+             results[i] = result
+         
+-        # sort results by the best
+-        sort = np.argsort(results)[::-1]
+-        # returns the number one best strategy
+-        return strategies[sort][0][0], results[sort][0][0][0]
++        best = int(np.argmax(results))
++        return strategies[best], results[best]
+ 
+     def check_unique(self, generation,tour,pack):
+         path_matches = np.where(np.all(generation['paths'] == tour, axis=1))[0]
+@@ -409,91 +408,43 @@ class MA_TTP:
+         return True
+ 
+     # Implementation of Memetic Algorithm solver seen in "On investigation of interdependence between sub-problems of the Travelling Thief Problem"
+-    def solve_TTP(self, generation, offspring=None, p_localsearch=0.05, p_mutate = 0.01, ls_max=1000, depth=50):
+-        if offspring:
+-            # very different strategy, making a whole new batch to fight local optima
+-            new_generation = np.empty(offspring, dtype=self.dtype)
+-        else:
++    def solve_TTP(self, generation, offspring=None, p_localsearch=0.05,
++                  p_mutate=0.01, ls_max=1000, depth=50):
++        """Generate children from the current parents, then select the best population."""
++        if offspring is None:
+             offspring = self.pop_size
+-            new_generation = generation #np.empty(offspring, dtype=self.dtype)
+-        
+-        for i in range(offspring):
+-            Y = []
+-            # replacement is false, so both parents are guaranteed to be totally different
+-            p_idx = self.rng.choice(len(generation), size=2,replace=False)
+-            # each parent is a pair of two arrays, [0] is the permutation of the tour, [1] is picks of the knapsack
+-            p1 = generation[p_idx[0]]
+-            p2 = generation[p_idx[1]]
+-
+-            # two child elements created for the tsp and kp parts of the solution
+-            newTour = self.ordered_crossover(p1[0], p2[0])
+-            newPack = self.onepoint_crossover(p1[1], p2[1])
+-            newScore = None
+-            # we want to do some light mutation to keep things diverse
+-            r = self.rng.random()
+-            if r < p_mutate:
+-                # Adjusts the new tour using 2-opt, not caring if it's directly better than existing
+-                newTour = self.twoopt_crossover(newTour)
+-                # adjusts the new pack using bitflip, same reasoning
+-                flip_mask = self.rng.random(self.inst.m) < 0.001
+-                newPack ^= flip_mask
+-
+-            # check that the new item isn't already represented by the population
+-            # odds of this are extraordinarily small with larger datasets
+-            # at this point, we know the new solution is worth adding to our generations set.
+-            if self.check_unique(generation,newTour,newPack):
+-                newScore = evaluate(self.inst, newTour, newPack, generous=True)
+-                Y = [newTour, newPack, newScore]
+-            
+-            r = self.rng.random()
+-            # if the random chance meets threshold for localsearch, which is computationally intensive and greedy, so we only want to do it sometimes for exploitation.
+-            if r < p_localsearch:
+-                lsTour = newTour
+-                lsPack = newPack
+-                lsScore = newScore if newScore else evaluate(self.inst, lsTour, lsPack)        
+-                # reference goes on forever until no more improvement. possible to do, but potentially just going to waste a lot of time, so we've got a hard limit of attempts, even if the attempts continue to incrementally
+-                # improve     
+-                for i in range(ls_max):
+-                    optTour, optScore = self.repeat_twoopt(lsTour, lsPack, depth)
+-                    flipPack, flipScore = self.repeat_bflip(lsTour, lsPack, depth, 0.05)
+-                    # TODO: add EX operator as well, potentially. Probably not practical on the very large problems, as again we'd be swapping just SO many solutions.
+-                    # we don't need to do too much here since we've only got two operators in the local searcher
+-                    # basically, if the best 2-opt outscores the best bitflip, then we use that one, and vice-versa.
+-                    if optScore>flipScore:
+-                        nTour = optTour
+-                        nPack = lsPack
+-                        nScore = optScore
+-                    else:
+-                        nTour = lsTour
+-                        nPack = flipPack
+-                        nScore = flipScore
+-                    # there's definitely a tidier way to do this but it's 4am.
+-                    if nScore > lsScore:
+-                        lsTour = nTour
+-                        lsPack = nPack
+-                        lsScore = nScore
+-                    else:
+-                        # Our new item is the freshly local-searched version of the parent tour.
+-                        Y = [lsTour, lsPack, lsScore]
+-                        # loop terminates if we don't see any actual improvement
+-                        # In the reference implementation, the loop genuinely goes on forever until it stops improving
+-                        # in order to allow for efficiency over big problems, this is limited to a set threshold
+-                        # the break may be worth using exclusively
++        children = np.empty(offspring, dtype=self.dtype)
++        count = 0
++        for _ in range(offspring):
++            a, b = self.rng.choice(len(generation), size=2, replace=False)
++            tour = self.ordered_crossover(generation[a]["paths"], generation[b]["paths"])
++            pack = self.onepoint_crossover(generation[a]["packs"], generation[b]["packs"])
++            if self.rng.random() < p_mutate:
++                tour = self.twoopt_crossover(tour)
++                pack ^= self.rng.random(self.inst.m) < 0.001
++            score = evaluate(self.inst, tour, pack)
++            # Compare the best sampled route and packing moves by their actual scores.
++            if self.rng.random() < p_localsearch:
++                for _ in range(ls_max):
++                    new_tour, tour_score = self.repeat_twoopt(tour, pack, depth)
++                    new_pack, pack_score = self.repeat_bflip(tour, pack, depth, 0.05)
++                    if max(tour_score, pack_score) <= score:
+                         break
+-            # If Y wasn't a duplicate
+-            if Y:
+-                struct_Y = np.array([(Y[0], Y[1], Y[2])], dtype=self.dtype)
+-                # new_generation[i] = struct_Y TODO: FIX OFFSPRING GENERATIONER
+-                np.append(new_generation, struct_Y, axis=0)
+-        scores = np.asarray(new_generation['score']).ravel() # [score[0] for score in new_generation["score"]]
+-        top_n_idx = np.argpartition(scores, -self.pop_size)[-self.pop_size:]
+-        top_n_idx = top_n_idx[np.argsort(scores[top_n_idx])[::-1]]
+-        # we want our generation to remain the same size, so we check the scores for all of our chromosomes so far and take the top n strategies.
+-        # n being the population size, so we maintain the same pop
+-        pruned_generation = new_generation[top_n_idx]
++                    if tour_score > pack_score:
++                        tour, score = new_tour, tour_score
++                    else:
++                        pack, score = new_pack, pack_score
++            if not validate(self.inst, tour, pack):
++                continue
++            if self.check_unique(generation, tour, pack) and self.check_unique(children[:count], tour, pack):
++                children[count] = (tour, pack, score)
++                count += 1
++
++        pool = np.concatenate((generation, children[:count]))
++        order = np.argsort(-pool["score"][:, 0], kind="stable")[:self.pop_size]
++        self.last_surviving_children = int(np.count_nonzero(order >= len(generation)))
++        return pool[order]
+ 
+-        
+-        return pruned_generation
+ 
+ def write_solution(inst, tour, picked, algname, start_time):
+     fname = f"{inst.path}.{algname}.{int(start_time * 1000)}"
+@@ -613,34 +564,31 @@ def solve(path, time_limit=600, seed=0, algname="ACOTTP"):
+     return best_tour, best_picked, best_val
+ 
+ 
+-def solve_MA(path, time_limit=600, seed=0, algname="MATTP"):
+-    """Solves a TTP instance using a Memetic Algorithm and local search.
+-    """
++def solve_MA(path, time_limit=600, seed=0, algname="MATTP", *, generations=None, population=100):
++    """Run the MA for a fixed generation count or check time between generations."""
+     start = time.time()
+-    deadline = start + time_limit - 15
+-    random.seed(seed)
+-    np.random.seed(seed)
+-
++    start_timer = time.monotonic()
+     inst = Instance(path)
+-
+-    # attempt at the MA method
+-    greenttp = MA_TTP(inst, pop_size=100)
+-    
++    model = MA_TTP(inst, pop_size=population, seed=seed)
++    current_gen = model.generations[0]
++    initial_score = np.max(current_gen["score"])
++    print(f"initial: {initial_score:.6f} (seed {seed})", flush=True)
+     it = 0
+-    current_gen = greenttp.generations[0]
+-    # iterate the MA method
+-    while time.time() < deadline - 0.2 * time_limit:
++    while (it < generations if generations is not None
++           else time.monotonic() - start_timer < time_limit):
+         it += 1
+-        current_gen = greenttp.solve_TTP(current_gen)
+-        print(current_gen[0]["score"][0])
++        current_gen = model.solve_TTP(current_gen)
++        if it == 1 or it % 10 == 0:
++            print(f"generation {it}: {current_gen[0]['score'][0]:.6f} "
++                  f"({model.last_surviving_children} offspring retained)", flush=True)
+ 
+-    # the pruned generation from solve_TTP is sorted by the top scores by default.
+-    best = current_gen[0]
++    # The initialization is unsorted when the budget allows zero generations.
++    best = current_gen[np.argmax(current_gen["score"])]
+     best_tour = best["paths"]
+     best_pack = best["packs"]
+     best_score = best["score"][0]
+     
+-    print(f"final: {best_score:.1f}  ({it} iterations, {time.time() - start:.0f}s)")
++    print(f"final: {best_score:.6f} ({it} generations, {time.monotonic() - start_timer:.2f}s)")
+     print("written to", write_solution(inst, best_tour, best_pack, algname, start))
+     return best_tour, best_pack, best_score
+     
+@@ -648,14 +596,22 @@ def solve_MA(path, time_limit=600, seed=0, algname="MATTP"):
+     
+ 
+ 
+-if __name__ == "__main__":
++def main():
+     ap = argparse.ArgumentParser()
+     ap.add_argument("instance")
+-    ap.add_argument("--time", type=float, default=600, help="seconds")
++    budget = ap.add_mutually_exclusive_group()
++    budget.add_argument("--time", type=float, default=600, help="seconds, checked between generations")
++    budget.add_argument("--generations", type=int, help="fixed generation count")
+     ap.add_argument("--seed", type=int, default=0)
+-    # args = ap.parse_args()
+-    # solve(args.instance, args.time, args.seed)
+-    # solve("src/joeblems/fnl4461_n22300_uncorr-similar-weights_05.ttp", 600, 0)
++    ap.add_argument("--population", type=int, default=100)
++    args = ap.parse_args()
++    if (args.population < 2 or args.seed < 0 or not math.isfinite(args.time)
++            or args.time <= 0 or (args.generations is not None and args.generations < 0)):
++        ap.error("Use a population of at least 2, a nonnegative seed and valid search budget.")
++    solve_MA(args.instance, args.time, args.seed,
++             generations=args.generations, population=args.population)
+ 
+-    solve_MA("src/joeblems/fnl4461_n22300_uncorr-similar-weights_05.ttp", 60, 0)
++
++if __name__ == "__main__":
++    main()
+ 
+diff --git a/tests/test_ma.py b/tests/test_ma.py
+new file mode 100644
+index 0000000..8b2ecd9
+--- /dev/null
++++ b/tests/test_ma.py
+@@ -0,0 +1,49 @@
++import unittest
++from types import SimpleNamespace
++from unittest.mock import patch
++
++import numpy as np
++from src import pt2
++
++
++class MemeticAlgorithmTests(unittest.TestCase):
++    def setUp(self):
++        self.ma = pt2.MA_TTP.__new__(pt2.MA_TTP)
++        self.ma.rng = np.random.default_rng(0)
++        self.ma.inst = SimpleNamespace(n=4, m=2)
++        self.ma.pop_size = 2
++        self.ma.dtype = np.dtype([
++            ("paths", int, (4,)), ("packs", np.uint8, (2,)),
++            ("score", float, (1,)),
++        ])
++
++    def test_highest_scoring_sample_is_selected_in_each_neighbourhood(self):
++        route = np.array([0, 1, 2, 3])
++        packing = np.array([0, 1], dtype=np.uint8)
++        for method, extra in [(self.ma.repeat_twoopt, ()), (self.ma.repeat_bflip, (0.05,))]:
++            with self.subTest(method=method.__name__):
++                with patch.object(pt2, "evaluate", side_effect=[2.0, 9.0, 6.0]):
++                    _, score = method(route, packing, 3, *extra)
++                self.assertEqual(score, 9.0)
++
++    def test_best_feasible_child_can_displace_parent(self):
++        parents = np.array([
++            ([0, 1, 2, 3], [0, 0], 4.0),
++            ([0, 2, 1, 3], [0, 1], 7.0),
++        ], dtype=self.ma.dtype)
++        route = np.array([0, 1, 3, 2])
++        packing = np.array([1, 0], dtype=np.uint8)
++        with (patch.object(self.ma, "ordered_crossover", return_value=route),
++              patch.object(self.ma, "onepoint_crossover", return_value=packing),
++              patch.object(pt2, "evaluate", return_value=9.0),
++              patch.object(pt2, "validate", return_value=True)):
++            survivors = self.ma.solve_TTP(parents, p_localsearch=0, p_mutate=0)
++        np.testing.assert_array_equal(survivors["score"].ravel(), [9.0, 7.0])
++        np.testing.assert_array_equal(survivors[0]["paths"], route)
++        np.testing.assert_array_equal(survivors[0]["packs"], packing)
++        self.assertEqual(self.ma.last_surviving_children, 1)
++        np.testing.assert_array_equal(parents["score"].ravel(), [4.0, 7.0])
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.50.1 (Apple Git-155)
+
