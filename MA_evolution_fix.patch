@@ -1,7 +1,6 @@
 From d310446d2a219ef789a4efd22bd6d61595ae71bd Mon Sep 17 00:00:00 2001
 Date: Tue, 8 Dec 2026 23:25:24 +0000
 Subject: [PATCH] Fix MA offspring selection and local candidate ranking
-
 ---
  MA_PATCH.md         |  38 +++++++++
  src/pt2/__init__.py | 190 +++++++++++++++++---------------------------
